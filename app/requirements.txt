@@ -1,0 +1,8 @@
+mutagen
+Pillow
+requests
+spotapi
+tkinterdnd2
+ytmusicapi
+yt-dlp
+spotdl
