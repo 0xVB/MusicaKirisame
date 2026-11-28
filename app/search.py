@@ -9,8 +9,9 @@ from ytmusicapi import YTMusic
 
 YOUTUBE_MUSIC = "YouTube Music"
 SPOTIFY = "Spotify"
+SOUNDCLOUD = "SoundCloud"
 MUSICBRAINZ = "MusicBrainz"
-SEARCH_SOURCES = (YOUTUBE_MUSIC, SPOTIFY, MUSICBRAINZ)
+SEARCH_SOURCES = (YOUTUBE_MUSIC, SPOTIFY, SOUNDCLOUD, MUSICBRAINZ)
 
 
 def getYoutubeThumbnail(videoId: str) -> str:
@@ -46,6 +47,13 @@ def searchYoutubeMusic(query: str) -> list[dict]:
         if len(unified) == 5:
             break
     return unified
+
+
+def searchYoutubeMusicVideoId(query: str) -> str:
+    for result in YTMusic().search(query, limit=5):
+        if result.get("resultType") in ("song", "video") and result.get("videoId"):
+            return result["videoId"]
+    return ""
 
 
 def _search_spotify_once(query: str) -> list[dict]:
@@ -146,6 +154,37 @@ def searchMusicBrainz(query: str) -> list[dict]:
     return unified
 
 
+def searchSoundCloud(query: str) -> list[dict]:
+    try:
+        from yt_dlp import YoutubeDL
+    except ImportError as error:
+        raise RuntimeError(
+            "SoundCloud search requires yt-dlp. Install requirements.txt."
+        ) from error
+
+    with YoutubeDL({
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": "in_playlist",
+        "skip_download": True,
+    }) as client:
+        response = client.extract_info(f"scsearch5:{query}", download=False)
+
+    unified = []
+    for result in (response or {}).get("entries", []) if isinstance(response, dict) else []:
+        if not isinstance(result, dict):
+            continue
+        unified.append({
+            "Title": result.get("track") or result.get("title") or "Unknown",
+            "Artists": result.get("artist") or result.get("uploader") or "Unknown",
+            "Album": result.get("album") or "Unknown",
+            "CoverArt": result.get("thumbnail") or "",
+        })
+        if len(unified) == 5:
+            break
+    return unified
+
+
 def searchMetadata(query: str, source: str) -> list[dict]:
     if source == YOUTUBE_MUSIC:
         return searchYoutubeMusic(query)
@@ -153,4 +192,6 @@ def searchMetadata(query: str, source: str) -> list[dict]:
         return searchSpotify(query)
     if source == MUSICBRAINZ:
         return searchMusicBrainz(query)
+    if source == SOUNDCLOUD:
+        return searchSoundCloud(query)
     raise ValueError(f"Unsupported search source: {source}")

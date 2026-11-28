@@ -12,7 +12,7 @@ from io import BytesIO
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 import winreg
 
 import requests
@@ -29,6 +29,7 @@ from ffmpeg_installer import (
     saveFFmpegPath,
 )
 from files import getMusicFiles, isMusicFile
+from files import renameAudioToTitle
 from metadata import (
     cropCoverArt,
     markProcessed,
@@ -39,6 +40,7 @@ from metadata import (
 from search import (
     MUSICBRAINZ,
     SEARCH_SOURCES,
+    SOUNDCLOUD,
     SPOTIFY,
     YOUTUBE_MUSIC,
     searchMetadata,
@@ -336,6 +338,13 @@ class Application:
         )
         self.cover_mode_box.grid(row=5, column=1, sticky="w", pady=(4, 0))
         self.cover_mode_box.bind("<<ComboboxSelected>>", self._cover_mode_changed)
+        self.rename_on_apply_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            self.metadata_form,
+            text="Rename file to title",
+            variable=self.rename_on_apply_var,
+            command=self._rename_on_apply_changed,
+        ).grid(row=6, column=1, sticky="w", pady=(6, 0))
 
         self.original_preview = tk.Canvas(
             self.detail_content,
@@ -516,6 +525,19 @@ class Application:
             if index < len(self.songs)
         ]
 
+    @staticmethod
+    def _canonical_path(path):
+        return os.path.normcase(str(Path(path).expanduser().resolve()))
+
+    @classmethod
+    def _paths_represent_same_file(cls, first, second):
+        try:
+            if os.path.samefile(first, second):
+                return True
+        except (FileNotFoundError, OSError):
+            pass
+        return cls._canonical_path(first) == cls._canonical_path(second)
+
     def _render_list(self, selected_paths=None):
         if selected_paths is None:
             selected_paths = {record["path"] for record in self._selected_records()}
@@ -675,6 +697,7 @@ class Application:
             self.cover_mode_var.set(
                 self._cover_mode_label(record.get("cover_mode", "source"))
             )
+            self.rename_on_apply_var.set(bool(record.get("rename_on_apply", False)))
             self._display_cover(record)
             self._set_message_text(
                 "Saving metadata..."
@@ -715,7 +738,7 @@ class Application:
                 style="Panel.TButton",
             ).pack(side="left", padx=(8, 0))
         if single_success or manual_edit:
-            if single_success and not record.get("metadata_ready"):
+            if single_success:
                 ttk.Button(
                     self.actions,
                     text="Retry",
@@ -745,6 +768,16 @@ class Application:
             ttk.Button(
                 self.actions,
                 text="Retry Download",
+                command=self._retry_download,
+                style="Panel.TButton",
+            ).pack(side="left", padx=(8, 0))
+        elif selected and all(
+            record["status"] == "failed" and record.get("download_error")
+            for record in selected
+        ):
+            ttk.Button(
+                self.actions,
+                text="Retry Downloads",
                 command=self._retry_download,
                 style="Panel.TButton",
             ).pack(side="left", padx=(8, 0))
@@ -1185,6 +1218,11 @@ class Application:
         self.cover_mode_var.set(self._cover_mode_label(record["cover_mode"]))
         self._display_cover(record)
 
+    def _rename_on_apply_changed(self):
+        selected = self._selected_records()
+        if len(selected) == 1:
+            selected[0]["rename_on_apply"] = bool(self.rename_on_apply_var.get())
+
     def _update_download_button(self):
         self.download_button.configure(
             state="disabled" if self.download_button_locks else "normal"
@@ -1529,7 +1567,7 @@ class Application:
         source_box = ttk.Combobox(
             frame,
             textvariable=source_var,
-            values=(YOUTUBE_MUSIC, SPOTIFY),
+            values=(YOUTUBE_MUSIC, SPOTIFY, SOUNDCLOUD),
             state="readonly",
             width=22,
         )
@@ -1637,7 +1675,55 @@ class Application:
             if not match:
                 raise ValueError("The Spotify link must point to a single track.")
             return f"https://open.spotify.com/track/{match.group(1)}"
-        raise ValueError("Choose YouTube Music or Spotify.")
+        if source == SOUNDCLOUD:
+            if "://" not in link:
+                link = f"https://{link}"
+            parsed = urlsplit(link)
+            host = (parsed.hostname or "").lower()
+            if host not in ("soundcloud.com", "www.soundcloud.com", "m.soundcloud.com", "on.soundcloud.com"):
+                raise ValueError("Enter a SoundCloud track link.")
+            if not parsed.path.strip("/") and host != "on.soundcloud.com":
+                raise ValueError("The SoundCloud link must point to a track.")
+            return f"{parsed.scheme.lower()}://{parsed.netloc}{parsed.path}"
+        raise ValueError("Choose YouTube Music, Spotify, or SoundCloud.")
+
+    @staticmethod
+    def _download_identity(source, link):
+        if not source or not link:
+            return None
+        if source == YOUTUBE_MUSIC and link.startswith("ytmusic-search:"):
+            query = " ".join(link.partition(":")[2].split()).casefold()
+            return source, ("search", query)
+
+        normalized_link = Application._normalize_download_link(source, link)
+        if source == SPOTIFY:
+            return source, urlsplit(normalized_link).path.rsplit("/", 1)[-1]
+        if source == YOUTUBE_MUSIC:
+            return source, parse_qs(urlsplit(normalized_link).query).get("v", [""])[0]
+        parsed = urlsplit(normalized_link)
+        return source, (
+            (parsed.hostname or "").casefold(),
+            parsed.path.rstrip("/").casefold(),
+        )
+
+    def _has_download_request(self, source, link):
+        identity = self._download_identity(source, link)
+        for record in self.songs:
+            for record_source, record_link in (
+                (record.get("download_source"), record.get("download_link")),
+                (
+                    record.get("download_source"),
+                    record.get("download_request_link"),
+                ),
+                (record.get("associated_source"), record.get("associated_link")),
+            ):
+                if (
+                    record_source
+                    and record_link
+                    and self._download_identity(record_source, record_link) == identity
+                ):
+                    return True
+        return False
 
     @staticmethod
     def _get_download_destination():
@@ -1669,6 +1755,8 @@ class Application:
         ffmpeg_preflighted=False,
         render=True,
     ):
+        if self._has_download_request(source, link):
+            return None
         if not findFFmpeg():
             if ffmpeg_preflighted:
                 messagebox.showerror(
@@ -1714,6 +1802,7 @@ class Application:
             "download_error": False,
             "download_source": source,
             "download_link": link,
+            "download_request_link": link,
             "download_destination": destination,
             "download_task_token": task_token,
             "download_phase": "fetching_metadata",
@@ -1774,17 +1863,24 @@ class Application:
 
     def _retry_download(self):
         selected = self._selected_records()
-        if len(selected) != 1:
+        if not selected or any(
+            record["status"] != "failed" or not record.get("download_error")
+            for record in selected
+        ):
             return
-        record = selected[0]
         if not findFFmpeg():
             self._show_ffmpeg_prompt(
-                on_ready=lambda: self._queue_retry_download(record)
+                on_ready=lambda: self._queue_retry_downloads(selected)
             )
             return
-        self._queue_retry_download(record)
+        self._queue_retry_downloads(selected)
 
-    def _queue_retry_download(self, record):
+    def _queue_retry_downloads(self, records):
+        for record in records:
+            self._queue_retry_download(record, render=False)
+        self._render_list()
+
+    def _queue_retry_download(self, record, render=True):
         task_token = f"download-{uuid.uuid4().hex}"
         record["status"] = "downloading"
         record["download_phase"] = "fetching_metadata"
@@ -1801,7 +1897,8 @@ class Application:
             "link": record["download_link"],
             "destination": record["download_destination"],
         })
-        self._render_list()
+        if render:
+            self._render_list()
 
     def _startup(self):
         registered = self._protocol_is_registered()
@@ -1927,14 +2024,32 @@ class Application:
                     parse_qs(parsed.query, keep_blank_values=True)
                 )
                 return
+            if (
+                len(parts) == 3
+                and parts[0].casefold() == "search"
+                and parts[1].casefold() in ("youtube", "yt", "ytmusic")
+            ):
+                query = unquote(parts[2]).strip()
+                if not query:
+                    raise ValueError("Enter a song title to search on YouTube Music.")
+                self._queue_download(
+                    YOUTUBE_MUSIC,
+                    f"ytmusic-search:{query}",
+                    self._get_download_destination(),
+                )
+                return
             if len(parts) == 2 and parts[0].lower() == "bulkdl":
                 provider = parts[1].lower()
                 if provider == "youtube":
                     source = YOUTUBE_MUSIC
                 elif provider == "spotify":
                     source = SPOTIFY
+                elif provider in ("soundcloud", "sc"):
+                    source = SOUNDCLOUD
                 else:
-                    raise ValueError("The bulk link must specify Youtube or Spotify.")
+                    raise ValueError(
+                        "The bulk link must specify Youtube, Spotify, or SoundCloud."
+                    )
                 query = parse_qs(parsed.query, keep_blank_values=True)
                 raw_ids = [
                     value
@@ -1960,16 +2075,42 @@ class Application:
                     self._get_download_destination(),
                 )
                 return
-            if len(parts) != 3 or parts[0].lower() != "download":
+            if len(parts) < 3 or parts[0].casefold() != "download":
                 raise ValueError("Unsupported Musica link.")
-            provider = parts[1].lower()
-            if provider == "youtube":
+            provider = parts[1].casefold()
+            if provider in ("youtube", "yt", "youtubemusic"):
                 source = YOUTUBE_MUSIC
+                if len(parts) != 3:
+                    raise ValueError("The YouTube download link must contain one video ID.")
+                link = self._normalize_download_link(source, unquote(parts[2]))
             elif provider == "spotify":
                 source = SPOTIFY
+                if len(parts) != 3:
+                    raise ValueError("The Spotify download link must contain one track ID.")
+                link = self._normalize_download_link(source, unquote(parts[2]))
+            elif provider in ("soundcloud", "sc"):
+                source = SOUNDCLOUD
+                if len(parts) == 3:
+                    link = self._normalize_download_link(source, unquote(parts[2]))
+                elif len(parts) == 4:
+                    artist = unquote(parts[2]).strip("/")
+                    track = unquote(parts[3]).strip("/")
+                    if not artist or not track:
+                        raise ValueError(
+                            "The SoundCloud link must include artist-name and track-name."
+                        )
+                    link = self._normalize_download_link(
+                        source,
+                        f"https://soundcloud.com/{artist}/{track}",
+                    )
+                else:
+                    raise ValueError(
+                        "Use a direct SoundCloud link or artist-name/track-name."
+                    )
             else:
-                raise ValueError("The Musica link must specify Youtube or Spotify.")
-            link = self._normalize_download_link(source, parts[2])
+                raise ValueError(
+                    "The Musica link must specify Youtube, Spotify, or SoundCloud."
+                )
             self._queue_download(source, link, self._get_download_destination())
         except ValueError as error:
             messagebox.showerror("Invalid Musica link", str(error), parent=self.root)
@@ -1998,7 +2139,9 @@ class Application:
             return YOUTUBE_MUSIC
         if normalized == "spotify":
             return SPOTIFY
-        raise ValueError("Platform must be YouTube Music or Spotify.")
+        if normalized == "soundcloud":
+            return SOUNDCLOUD
+        raise ValueError("Platform must be YouTube Music, Spotify, or SoundCloud.")
 
     @staticmethod
     def _source_from_search_on(value):
@@ -2009,9 +2152,13 @@ class Application:
             return YOUTUBE_MUSIC
         if normalized == "spotify":
             return SPOTIFY
+        if normalized == "soundcloud":
+            return SOUNDCLOUD
         if normalized == "musicbrainz":
             return MUSICBRAINZ
-        raise ValueError("SearchOn must be YouTube Music, Spotify, or MusicBrainz.")
+        raise ValueError(
+            "SearchOn must be YouTube Music, Spotify, SoundCloud, or MusicBrainz."
+        )
 
     def _handle_add_song_uri(self, parameters):
         file_path = self._uri_parameter(parameters, "FilePath")
@@ -2050,10 +2197,16 @@ class Application:
         source = self._source_from_platform(platform)
         link = self._normalize_download_link(source, identifier)
         resolved = str(path.resolve())
-        path_key = resolved.casefold()
-        if any(song["path"].casefold() == path_key for song in self.songs):
+        path_key = self._canonical_path(resolved)
+        if any(
+            self._paths_represent_same_file(resolved, song["path"])
+            for song in self.songs
+        ):
             return
-        if path_key in self.associated_pending:
+        if any(
+            pending_path == path_key
+            for pending_path in self.associated_pending
+        ):
             return
         self.associated_pending.add(path_key)
         self.jobs.put({
@@ -2140,16 +2293,23 @@ class Application:
         self._add_paths(self.root.tk.splitlist(event.data))
 
     def _add_paths(self, paths):
-        existing = {str(Path(record["path"]).resolve()).casefold() for record in self.songs}
+        existing = {
+            str(self._canonical_path(record["path"]))
+            for record in self.songs
+        }
         added = False
         for path in paths:
             candidate = Path(path)
             if not isMusicFile(str(candidate)):
                 continue
             resolved = str(candidate.resolve())
-            if resolved.casefold() in existing:
+            canonical = self._canonical_path(resolved)
+            if canonical in existing or any(
+                self._paths_represent_same_file(resolved, record["path"])
+                for record in self.songs
+            ):
                 continue
-            existing.add(resolved.casefold())
+            existing.add(canonical)
             self.songs.append({
                 "path": resolved,
                 "display_name": candidate.name,
@@ -2283,12 +2443,17 @@ class Application:
     def _retry_selected(self):
         for record in self._selected_records():
             if record["status"] == "success":
+                file_title = Path(record["path"]).stem
+                record["query"] = file_title
+                if not record["metadata"].get("Title") or record["metadata"].get("Title") == "Unknown":
+                    record["metadata"]["Title"] = file_title
                 record["status"] = "failed"
                 record["error"] = ""
                 record["results"] = []
-                record["metadata"] = {}
                 record["cover_image"] = None
                 record["cover_cache"] = {}
+                record["metadata_ready"] = False
+                record["manual_edit"] = False
         self._render_list()
 
     def _set_result(self, record, index):
@@ -2642,12 +2807,14 @@ class Application:
                 cover_image = record.get("cover_image")
             record["saving"] = True
             record["error"] = ""
+            rename_on_apply = bool(record.get("rename_on_apply", False))
             self.jobs.put({
                 "kind": "save",
                 "path": record["path"],
                 "token": record["cover_token"],
                 "metadata": dict(record["metadata"]),
                 "crop": dict(record["crop"]),
+                "rename_on_apply": rename_on_apply,
                 "cover_image": (
                     cover_image.copy()
                     if cover_image is not None
@@ -2722,16 +2889,36 @@ class Application:
                         coverImage=job.get("cover_image"),
                     ):
                         raise RuntimeError("The metadata could not be written.")
-                    if not markProcessed(job["path"]):
+                    renamed_path = job["path"]
+                    if job.get("rename_on_apply"):
+                        try:
+                            renamed_path = renameAudioToTitle(
+                                job["path"],
+                                job["metadata"].get("Title") or "",
+                            )
+                        except Exception as error:
+                            raise RuntimeError(str(error)) from error
+                    if not markProcessed(renamed_path):
                         raise RuntimeError("Metadata was written, but the file could not be marked as processed.")
-                    result = {"kind": kind, "value": True, "error": None}
+                    result = {
+                        "kind": kind,
+                        "value": True,
+                        "error": None,
+                        "renamed_path": renamed_path,
+                    }
                 except Exception as error:
-                    result = {"kind": kind, "value": False, "error": str(error)}
+                    result = {
+                        "kind": kind,
+                        "value": False,
+                        "error": str(error),
+                        "renamed_path": job["path"],
+                    }
             else:
                 continue
             result.update(path=job["path"], token=job["token"])
             if kind == "associated":
                 result["source"] = job["source"]
+                result["link"] = job["link"]
             self.results.put(result)
 
     def _download_coordinator(self):
@@ -2743,6 +2930,36 @@ class Application:
             self._collect_pending_downloads(batch)
             prepared_jobs = []
             reserved_stems = {}
+
+            def download_prepared(job, prepared, report_phase):
+                self.results.put({
+                    "kind": "download_phase",
+                    "phase": "downloading",
+                    "path": job["path"],
+                    "token": job["token"],
+                    "task_token": job["task_token"],
+                })
+                try:
+                    value = downloadAudio(
+                        job["destination"],
+                        prepared,
+                        progress_callback=report_phase,
+                        cancel_event=job["cancel_event"],
+                    )
+                    result = {"value": value, "error": None}
+                except Exception as error:
+                    result = {
+                        "value": None,
+                        "error": f"{error}\n{traceback.format_exc()}",
+                    }
+                result.update(
+                    kind="download",
+                    path=job["path"],
+                    token=job["token"],
+                    task_token=job["task_token"],
+                )
+                self.results.put(result)
+
             index = 0
             while index < len(batch):
                 job = batch[index]
@@ -2777,14 +2994,6 @@ class Application:
                         cancel_event=job["cancel_event"],
                         reserved_stems=reserved_for_destination,
                     )
-                    prepared_jobs.append((job, prepared, report_phase))
-                    self.results.put({
-                        "kind": "download_metadata",
-                        "value": dict(prepared["metadata"]),
-                        "path": job["path"],
-                        "token": job["token"],
-                        "task_token": job["task_token"],
-                    })
                 except Exception as error:
                     self.results.put({
                         "kind": "download",
@@ -2794,36 +3003,23 @@ class Application:
                         "token": job["token"],
                         "task_token": job["task_token"],
                     })
+                else:
+                    self.results.put({
+                        "kind": "download_metadata",
+                        "value": dict(prepared["metadata"]),
+                        "download_link": prepared.get("download_link"),
+                        "path": job["path"],
+                        "token": job["token"],
+                        "task_token": job["task_token"],
+                    })
+                    if job["source"] == SPOTIFY:
+                        download_prepared(job, prepared, report_phase)
+                    else:
+                        prepared_jobs.append((job, prepared, report_phase))
                 self._collect_pending_downloads(batch)
 
             for job, prepared, report_phase in prepared_jobs:
-                self.results.put({
-                    "kind": "download_phase",
-                    "phase": "downloading",
-                    "path": job["path"],
-                    "token": job["token"],
-                    "task_token": job["task_token"],
-                })
-                try:
-                    value = downloadAudio(
-                        job["destination"],
-                        prepared,
-                        progress_callback=report_phase,
-                        cancel_event=job["cancel_event"],
-                    )
-                    result = {"value": value, "error": None}
-                except Exception as error:
-                    result = {
-                        "value": None,
-                        "error": f"{error}\n{traceback.format_exc()}",
-                    }
-                result.update(
-                    kind="download",
-                    path=job["path"],
-                    token=job["token"],
-                    task_token=job["task_token"],
-                )
-                self.results.put(result)
+                download_prepared(job, prepared, report_phase)
 
     def _collect_pending_downloads(self, batch):
         while True:
@@ -2859,7 +3055,7 @@ class Application:
                 continue
             if result["kind"] == "associated":
                 path = result["path"]
-                self.associated_pending.discard(path.casefold())
+                self.associated_pending.discard(self._canonical_path(path))
                 if result["error"]:
                     messagebox.showerror(
                         "Could not add associated song",
@@ -2874,8 +3070,10 @@ class Application:
                         parent=self.root,
                     )
                     continue
-                path_key = path.casefold()
-                if any(song["path"].casefold() == path_key for song in self.songs):
+                if any(
+                    self._paths_represent_same_file(path, song["path"])
+                    for song in self.songs
+                ):
                     continue
                 metadata = {
                     field: result["value"].get(field, "") or ""
@@ -2888,6 +3086,8 @@ class Application:
                     "query": metadata["Title"],
                     "suffix": "",
                     "source": result["source"],
+                    "associated_source": result["source"],
+                    "associated_link": result["link"],
                     "results": [dict(metadata)],
                     "result_index": 0,
                     "metadata": metadata,
@@ -2922,6 +3122,8 @@ class Application:
                 ):
                     continue
                 metadata = result["value"]
+                if result.get("download_link"):
+                    record["download_link"] = result["download_link"]
                 record["metadata"] = {
                     field: metadata.get(field, "") or ""
                     for field in ("Title", "Artists", "Album", "CoverArt")
@@ -2952,31 +3154,72 @@ class Application:
                         record["display_name"] = "Download failed"
                 else:
                     downloaded = result["value"]
-                    record["path"] = downloaded["path"]
-                    record["status"] = "success"
-                    record["metadata_ready"] = True
-                    record["download_error"] = False
-                    record["metadata"] = {
+                    downloaded_path = downloaded["path"]
+                    metadata = {
                         field: downloaded["metadata"].get(field, "") or ""
                         for field in ("Title", "Artists", "Album", "CoverArt")
                     }
-                    record["display_name"] = (
-                        self._metadata_display_name(record["metadata"])
-                        or Path(downloaded["path"]).name
+                    duplicate = next(
+                        (
+                            song for song in self.songs
+                            if song is not record
+                            and self._paths_represent_same_file(
+                                downloaded_path,
+                                song["path"],
+                            )
+                        ),
+                        None,
                     )
-                    record["results"] = [dict(record["metadata"])]
-                    record["result_index"] = 0
-                    record["cover_image"] = downloaded.get("cover_image")
-                    record["cover_cache"] = {
-                        0: record["cover_image"]
-                    } if record["cover_image"] is not None else {}
-                    record["original_cover"] = None
-                    record["cover_mode"] = "source"
-                    record["manual_edit"] = False
-                    record["cover_token"] += 1
-                    record["cover_error"] = ""
-                    record["cover_loading"] = False
-                    record["error"] = ""
+                    if duplicate is not None:
+                        duplicate["path"] = str(Path(downloaded_path).resolve())
+                        duplicate["status"] = "success"
+                        duplicate["metadata_ready"] = True
+                        duplicate["download_error"] = False
+                        duplicate["metadata"] = metadata
+                        duplicate["display_name"] = (
+                            self._metadata_display_name(metadata)
+                            or Path(downloaded_path).name
+                        )
+                        duplicate["results"] = [dict(metadata)]
+                        duplicate["result_index"] = 0
+                        duplicate["cover_image"] = downloaded.get("cover_image")
+                        duplicate["cover_cache"] = (
+                            {0: duplicate["cover_image"]}
+                            if duplicate["cover_image"] is not None
+                            else {}
+                        )
+                        duplicate["original_cover"] = None
+                        duplicate["cover_mode"] = "source"
+                        duplicate["manual_edit"] = False
+                        duplicate["cover_token"] += 1
+                        duplicate["cover_error"] = ""
+                        duplicate["cover_loading"] = False
+                        duplicate["error"] = ""
+                        self.songs.remove(record)
+                        selected_paths = {str(Path(downloaded_path).resolve())}
+                    else:
+                        record["path"] = downloaded_path
+                        record["status"] = "success"
+                        record["metadata_ready"] = True
+                        record["download_error"] = False
+                        record["metadata"] = metadata
+                        record["display_name"] = (
+                            self._metadata_display_name(metadata)
+                            or Path(downloaded_path).name
+                        )
+                        record["results"] = [dict(metadata)]
+                        record["result_index"] = 0
+                        record["cover_image"] = downloaded.get("cover_image")
+                        record["cover_cache"] = {
+                            0: record["cover_image"]
+                        } if record["cover_image"] is not None else {}
+                        record["original_cover"] = None
+                        record["cover_mode"] = "source"
+                        record["manual_edit"] = False
+                        record["cover_token"] += 1
+                        record["cover_error"] = ""
+                        record["cover_loading"] = False
+                        record["error"] = ""
                 download_finished = True
                 changed = True
             elif result["kind"] == "search":
@@ -3023,6 +3266,9 @@ class Application:
             elif result["kind"] == "save":
                 record["saving"] = False
                 if result["value"]:
+                    renamed_path = result.get("renamed_path")
+                    if renamed_path:
+                        record["path"] = str(Path(renamed_path).resolve())
                     selected_paths = self._remove_song_records([record])
                 else:
                     record["error"] = f"Could not apply metadata: {result['error']}"

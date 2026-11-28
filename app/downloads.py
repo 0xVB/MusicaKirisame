@@ -12,8 +12,14 @@ from pathlib import Path
 from PIL import Image
 
 from ffmpeg_installer import findFFmpeg
+from files import sanitizeFilename
 from metadata import clearMetadata, markDownloaded, readCoverArt
-from search import SPOTIFY, YOUTUBE_MUSIC
+from search import (
+    SOUNDCLOUD,
+    SPOTIFY,
+    YOUTUBE_MUSIC,
+    searchYoutubeMusicVideoId,
+)
 
 
 class DownloadCancelled(RuntimeError):
@@ -232,6 +238,23 @@ def fetchAssociatedMetadata(source: str, link: str) -> dict:
             "Album": info.get("album") or "",
             "CoverArt": info.get("thumbnail") or "",
         }
+    elif source == SOUNDCLOUD:
+        try:
+            from yt_dlp import YoutubeDL
+        except ImportError as error:
+            raise RuntimeError(
+                "SoundCloud metadata requires yt-dlp. Install requirements.txt."
+            ) from error
+        with YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True}) as client:
+            info = client.extract_info(link, download=False)
+        if not isinstance(info, dict):
+            raise RuntimeError("SoundCloud did not return track metadata.")
+        metadata = {
+            "Title": info.get("track") or info.get("title") or "",
+            "Artists": info.get("artist") or info.get("uploader") or "",
+            "Album": info.get("album") or "",
+            "CoverArt": info.get("thumbnail") or "",
+        }
     else:
         raise ValueError(f"Unsupported metadata source: {source}")
 
@@ -252,12 +275,22 @@ def prepareAudioDownload(
     folder = Path(destination).expanduser()
     folder.mkdir(parents=True, exist_ok=True)
 
-    if source == YOUTUBE_MUSIC:
+    if source in (YOUTUBE_MUSIC, SOUNDCLOUD):
+        if source == YOUTUBE_MUSIC and link.startswith("ytmusic-search:"):
+            query = link.partition(":")[2].strip()
+            if not query:
+                raise ValueError("Enter a song title to search on YouTube Music.")
+            _report_progress(progress_callback, "Searching YouTube Music")
+            video_id = searchYoutubeMusicVideoId(query)
+            if not video_id:
+                raise RuntimeError("No matching YouTube Music track was found.")
+            link = f"https://music.youtube.com/watch?v={video_id}"
+
         try:
             from yt_dlp import YoutubeDL
         except ImportError as error:
             raise RuntimeError(
-                "YouTube downloads require yt-dlp. Install requirements.txt."
+                f"{source} downloads require yt-dlp. Install requirements.txt."
             ) from error
 
         options = {
@@ -285,11 +318,11 @@ def prepareAudioDownload(
         }
         client = YoutubeDL(options)
         try:
-            _report_progress(progress_callback, "Fetching YouTube Music metadata")
+            _report_progress(progress_callback, f"Fetching {source} metadata")
             info = client.extract_info(link, download=False)
             _check_cancelled(cancel_event)
             if not isinstance(info, dict):
-                raise RuntimeError("YouTube Music did not return track metadata.")
+                raise RuntimeError(f"{source} did not return track metadata.")
             metadata = {
                 "Title": info.get("track") or info.get("title") or "",
                 "Artists": info.get("artist") or info.get("uploader") or "",
@@ -310,6 +343,7 @@ def prepareAudioDownload(
             raise
         return {
             "source": source,
+            "download_link": link,
             "metadata": metadata,
             "client": client,
             "info": info,
@@ -340,6 +374,7 @@ def prepareAudioDownload(
             raise
         return {
             "source": source,
+            "download_link": link,
             "metadata": metadata,
             "save_file": cache_name,
             "output_stem": stem,
@@ -349,8 +384,7 @@ def prepareAudioDownload(
 
 
 def _safe_filename(value: str) -> str:
-    value = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", value).strip(" .")
-    return value or "Untitled"
+    return sanitizeFilename(value)
 
 
 def _available_stem(folder: Path, title: str, reserved_stems=None) -> str:
@@ -419,7 +453,7 @@ def downloadAudio(
     try:
         _check_cancelled(cancel_event)
         _report_progress(progress_callback, "downloading")
-        if source == YOUTUBE_MUSIC:
+        if source in (YOUTUBE_MUSIC, SOUNDCLOUD):
             prepared["client"].process_ie_result(prepared["info"], download=True)
         elif source == SPOTIFY:
             output = str(folder / f"{stem}.{{output-ext}}")

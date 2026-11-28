@@ -1,4 +1,5 @@
 # Utility for classifying files
+import re
 from pathlib import Path
 from metadata import isProcessed, isProcessedBy
 
@@ -9,6 +10,49 @@ MUSIC_EXTENSIONS = {
     ".m4a",
     ".mp4"
 }
+
+
+def sanitizeFilename(value: str, fallback: str = "Untitled") -> str:
+    try:
+        name = str(value or "").strip()
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)
+        name = re.sub(r"[.\s]+$", "", name)
+        name = name.strip()
+        if not name or name.casefold() in {
+            "con", "prn", "aux", "nul",
+            *(f"com{i}" for i in range(1, 10)),
+            *(f"lpt{i}" for i in range(1, 10)),
+        }:
+            name = fallback
+        return name[:255]
+    except Exception:
+        return fallback
+
+
+def renameAudioToTitle(filepath: str, title: str) -> str:
+    try:
+        source = Path(filepath).expanduser()
+        cleaned_title = sanitizeFilename(title)
+        if not source.is_file():
+            raise FileNotFoundError(f"File not found: {source}")
+
+        destination = source.with_name(f"{cleaned_title}{source.suffix.lower()}")
+        if destination.resolve() == source.resolve():
+            return str(source)
+
+        candidate = destination
+        suffix = 2
+        while candidate.exists():
+            candidate = source.with_name(
+                f"{cleaned_title}_{suffix}{source.suffix.lower()}"
+            )
+            suffix += 1
+        source.rename(candidate)
+        return str(candidate.resolve())
+    except Exception as error:
+        raise RuntimeError(
+            f"Could not rename the file using the title: {error}"
+        ) from error
 
 # Works for only files supported, not all music files
 def isMusicFile(fileName: str) -> bool:

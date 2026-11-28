@@ -1,8 +1,7 @@
 <div align="center">
 <img src="docs/Col256.png" alt="Musica Kirisame Logo">
 <h1>Musica Kirisame</h1>
-<p>A Windows-friendly desktop tool for finding and applying song metadata from
-YouTube Music, Spotify, and MusicBrainz.
+<p>A free & open source music utility tool for downloading & organizing your music library from Youtube Music, Spotify, MusicBrainz, and Soundcloud.
 </p>
 </div>
 
@@ -44,21 +43,37 @@ exists in the destination.
 
 On startup, Musica can register the per-user `Musica://` link handler. External
 apps can request downloads with `Musica://Download/Youtube/VIDEO_ID` or
-`Musica://Download/Spotify/SONG_ID`; requests are forwarded to the existing
-window when Musica is already running. Bulk requests can use
+`Musica://Download/Spotify/SONG_ID`. SoundCloud tracks use the artist and track
+path directly:
+
+`Musica://Download/Soundcloud/artist-name/track-name`
+
+For example, the SoundCloud link
+`https://soundcloud.com/artist-name/song-name` is written as
+`Musica://Download/Soundcloud/artist-name/song-name`. URI operation names,
+provider names, and query parameter names are not case-sensitive.
+
+Requests are forwarded to the existing window when Musica is already running.
+Bulk requests can use
 `Musica://BulkDL/Youtube?Ids=VIDEO_ID_1,VIDEO_ID_2` or
-`Musica://BulkDL/Spotify?Ids=SONG_ID_1,SONG_ID_2`; repeated `Ids` query
-parameters are also accepted. Both use the destination selected in the
+`Musica://BulkDL/Spotify?Ids=SONG_ID_1,SONG_ID_2`. For SoundCloud, encode each
+track URL in the `Ids` value, for example:
+`Musica://BulkDL/SoundCloud?Ids=https%3A%2F%2Fsoundcloud.com%2Fartist-name%2Fsong-name`.
+Repeated `Ids` query parameters are also accepted. Bulk requests use the
+destination selected in the
 Download dialog, which is saved across launches (initially the user's Music
 folder).
 
 To add a local file in the idle state, use `Musica://AddSong?FilePath=...`.
 Optional `Title=...` overrides the prefilled search text, and
-`SearchOn=Youtube`, `Spotify`, or `MusicBrainz` chooses the provider (default:
+`SearchOn=Youtube`, `Spotify`, `SoundCloud`, or `MusicBrainz` chooses the provider (default:
 YouTube Music); the user can review these settings and start the search. For a
 specific associated source track, use
 `Musica://AddAssociated?FilePath=...&Platform=Youtube&Id=...` or
-`Musica://AddAssociated?FilePath=...&Platform=Spotify&Id=...`. Associated
+`Musica://AddAssociated?FilePath=...&Platform=Spotify&Id=...`. SoundCloud
+associated tracks use `Platform=SoundCloud` and an encoded track URL:
+`Musica://AddAssociated?FilePath=...&Platform=SoundCloud&Id=https%3A%2F%2Fsoundcloud.com%2Fartist-name%2Fsong-name`.
+Associated
 requests fetch metadata first and add the local file only when the lookup
 succeeds; the fetched metadata is its single ready-to-apply match. `FilePath`
 and other query values must be URL-encoded when they contain reserved
